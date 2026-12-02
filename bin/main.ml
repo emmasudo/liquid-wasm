@@ -15,20 +15,23 @@ open Types
   )
 *)
 
-let main_type = { params = []; results = [] }
-let udiv_type = { params = [ i32; nonzero_i32 ]; results = [ i32 ] }
+let safe_div_type = { params = [ i32; i32 ]; results = [ i32 ] }
 
-let udiv =
-  { ftype = 1l; locals = []; body = [ LocalGet 0l; LocalGet 1l; I32DivU ] }
-
-let main =
+let safe_div =
   {
     ftype = 0l;
     locals = [];
-    body = [ I32Const 2l; I32Const 1l; Call 1l; Drop ];
+    body =
+      [
+        LocalGet 1l;
+        If
+          ( BlockTypeVal (Some i32),
+            [ LocalGet 0l; LocalGet 1l; I32DivU ],
+            [ I32Const 0l ] );
+      ];
   }
 
-let example = { types = [ main_type; udiv_type ]; funcs = [ main; udiv ] }
+let example = { types = [ safe_div_type ]; funcs = [ safe_div ] }
 
 let () =
   Typing.check_module example;

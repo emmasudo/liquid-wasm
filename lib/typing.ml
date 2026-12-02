@@ -2,20 +2,36 @@ open Types
 
 exception Invalid of string
 
+type symbol = Local of localidx | Temporary of int
+type operand = { symbol : symbol; ty : valtype }
+type path = Reachable of (symbol * predicate) list | Unreachable
+
 type context = {
   types : functype list;
   funcs : functype list;
   locals : valtype list;
   labels : resulttype list;
   return : resulttype option;
+  path : path;
+  next_temporary : int ref;
 }
 
-let empty = { types = []; funcs = []; locals = []; labels = []; return = None }
+let empty =
+  {
+    types = [];
+    funcs = [];
+    locals = [];
+    labels = [];
+    return = None;
+    path = Reachable [];
+    next_temporary = ref 0;
+  }
 
 let lookup what (xs : 'a list) (i : int32) : 'a =
-  match List.nth_opt xs (Int32.to_int i) with
+  let entry = Option.bind (Int32.unsigned_to_int i) (List.nth_opt xs) in
+  match entry with
   | Some x -> x
-  | None -> raise (Invalid (Printf.sprintf "unknown %s %ld" what i))
+  | None -> raise (Invalid (Printf.sprintf "unknown %s %lu" what i))
 
 let context_of_module (m : module_) : context =
   {
@@ -32,7 +48,15 @@ let context_of_func (c : context) (f : func) : context =
     locals = ft.params @ List.map zero f.locals;
     labels = [ ft.results ];
     return = Some ft.results;
+    path = Reachable [];
+    next_temporary = ref 0;
   }
+
+let functype_of_blocktype (c : context) (bt : blocktype) : functype =
+  match bt with
+  | BlockTypeIdx x -> lookup "type" c.types x
+  | BlockTypeVal None -> { params = []; results = [] }
+  | BlockTypeVal (Some t) -> { params = []; results = [ t ] }
 
 (* TODO: MAKE SURE TO ADJUST DROP WHEN SUPPORTING MORE TYPES *)
 let type_of_instr (c : context) (i : instr) : functype =
@@ -43,6 +67,9 @@ let type_of_instr (c : context) (i : instr) : functype =
   | I32DivU -> { params = [ i32; nonzero_i32 ]; results = [ i32 ] }
   | Call x -> lookup "function" c.funcs x
   | Drop -> { params = [ i32 ]; results = [] }
+  | If (bt, _, _) ->
+      let ft = functype_of_blocktype c bt in
+      { ft with params = ft.params @ [ i32 ] }
 
 let string_of_valtype (t : valtype) : string =
   let base = match t.base with I32 -> "i32" in
@@ -64,40 +91,96 @@ let implies (p : predicate) (q : predicate) : bool =
   | (True | NotEqual _), Equal _ -> false
   | True, NotEqual _ -> false
 
-let subtype (s : valtype) (t : valtype) : bool =
-  s.base = t.base && implies s.refinement t.refinement
+let fresh_operand c ty =
+  let id = !(c.next_temporary) in
+  c.next_temporary := id + 1;
+  { symbol = Temporary id; ty }
 
-let check_sub (s : valtype) (t : valtype) : unit =
-  if not (subtype s t) then
+let entails c operand predicate =
+  match c.path with
+  | Unreachable -> true
+  | Reachable facts ->
+      implies operand.ty.refinement predicate
+      || List.exists
+           (fun (symbol, fact) ->
+             symbol = operand.symbol && implies fact predicate)
+           facts
+
+let negate = function
+  | Equal n -> Some (NotEqual n)
+  | NotEqual n -> Some (Equal n)
+  | True -> None
+
+let assume c operand ~fact =
+  match (c.path, negate fact) with
+  | Unreachable, _ | _, None -> c
+  | Reachable facts, Some negation ->
+      if entails c operand negation then { c with path = Unreachable }
+      else { c with path = Reachable ((operand.symbol, fact) :: facts) }
+
+let check_sub c operand expected =
+  if
+    operand.ty.base <> expected.base
+    || not (entails c operand expected.refinement)
+  then
     raise
       (Invalid
          (Printf.sprintf "type mismatch: %s is not a subtype of %s"
-            (string_of_valtype s) (string_of_valtype t)))
+            (string_of_valtype operand.ty)
+            (string_of_valtype expected)))
 
-let check_instr (c : context) (stack : valtype list) (i : instr) : valtype list
-    =
-  let t = type_of_instr c i in
-  let rec pop expected stack =
-    match (expected, stack) with
-    | [], rest -> rest
-    | e :: es, s :: ss ->
-        check_sub s e;
-        pop es ss
-    | _ :: _, [] -> raise (Invalid "operand stack underflow")
-  in
-  List.rev_append t.results (pop (List.rev t.params) stack)
+let pop_operand c expected stack =
+  match stack with
+  | operand :: rest ->
+      check_sub c operand expected;
+      (operand, rest)
+  | [] -> raise (Invalid "operand stack underflow")
 
-let check_func (c : context) (f : func) : unit =
-  let c = context_of_func c f in
-  let results = Option.get c.return in
-  let stack = List.fold_left (check_instr c) [] f.body in
+let rec pop c expected stack =
+  match expected with
+  | [] -> ([], stack)
+  | ty :: remaining ->
+      let operand, stack = pop_operand c ty stack in
+      let popped, rest = pop c remaining stack in
+      (operand :: popped, rest)
+
+let check_results c (stack : operand list) (results : resulttype) : unit =
   let final = List.rev stack in
   if List.length final <> List.length results then
     raise
       (Invalid
          (Printf.sprintf "expected %d result(s), body leaves %d"
             (List.length results) (List.length final)));
-  List.iter2 check_sub final results
+  List.iter2 (check_sub c) final results
+
+let rec check_instr c stack = function
+  | LocalGet x ->
+      let ty = lookup "local" c.locals x in
+      { symbol = Local x; ty } :: stack
+  | If (bt, then_, else_) ->
+      let ft = functype_of_blocktype c bt in
+      let condition, stack = pop_operand c i32 stack in
+      let params, rest = pop c (List.rev ft.params) stack in
+      let branch = { c with labels = ft.results :: c.labels } in
+      let then_context = assume branch condition ~fact:(NotEqual 0l) in
+      let else_context = assume branch condition ~fact:(Equal 0l) in
+      check_block then_context params ft.results then_;
+      check_block else_context params ft.results else_;
+      List.rev_append (List.map (fresh_operand c) ft.results) rest
+  | instr ->
+      let ft = type_of_instr c instr in
+      let _, rest = pop c (List.rev ft.params) stack in
+      List.rev_append (List.map (fresh_operand c) ft.results) rest
+
+and check_block c params results body =
+  let stack = List.fold_left (check_instr c) params body in
+  check_results c stack results
+
+let check_func (c : context) (f : func) : unit =
+  let c = context_of_func c f in
+  let results = Option.get c.return in
+  let stack = List.fold_left (check_instr c) [] f.body in
+  check_results c stack results
 
 let check_module (m : module_) : unit =
   let c = context_of_module m in
