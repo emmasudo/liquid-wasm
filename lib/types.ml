@@ -14,6 +14,7 @@ type blocktype = BlockTypeIdx of typeidx | BlockTypeVal of valtype option
 type instr =
   | I32Const of int32
   | LocalGet of localidx
+  | LocalSet of localidx
   | I32DivU
   | Call of funcidx
   | Drop

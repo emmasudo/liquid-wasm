@@ -9,7 +9,7 @@ type path = Reachable of (symbol * predicate) list | Unreachable
 type context = {
   types : functype list;
   funcs : functype list;
-  locals : valtype list;
+  locals : operand list;
   labels : resulttype list;
   return : resulttype option;
   path : path;
@@ -43,9 +43,14 @@ let context_of_module (m : module_) : context =
 let context_of_func (c : context) (f : func) : context =
   let ft = lookup "type" c.types f.ftype in
   let zero (b : numtype) = { base = b; refinement = Equal 0l } in
+  let locals =
+    List.mapi
+      (fun index ty -> { symbol = Local (Int32.of_int index); ty })
+      (ft.params @ List.map zero f.locals)
+  in
   {
     c with
-    locals = ft.params @ List.map zero f.locals;
+    locals;
     labels = [ ft.results ];
     return = Some ft.results;
     path = Reachable [];
@@ -63,7 +68,8 @@ let type_of_instr (c : context) (i : instr) : functype =
   match i with
   | I32Const n ->
       { params = []; results = [ { base = I32; refinement = Equal n } ] }
-  | LocalGet x -> { params = []; results = [ lookup "local" c.locals x ] }
+  | LocalGet x -> { params = []; results = [ (lookup "local" c.locals x).ty ] }
+  | LocalSet _ -> { params = [ i32 ]; results = [] }
   | I32DivU -> { params = [ i32; nonzero_i32 ]; results = [ i32 ] }
   | Call x -> lookup "function" c.funcs x
   | Drop -> { params = [ i32 ]; results = [] }
@@ -153,10 +159,29 @@ let check_results c (stack : operand list) (results : resulttype) : unit =
             (List.length results) (List.length final)));
   List.iter2 (check_sub c) final results
 
+let merge_locals c then_context else_context =
+  match (then_context.path, else_context.path) with
+  | Unreachable, _ -> else_context.locals
+  | _, Unreachable -> then_context.locals
+  | Reachable _, Reachable _ ->
+      List.map2
+        (fun left right ->
+          if left.symbol = right.symbol then left
+          else fresh_operand c { left.ty with refinement = True })
+        then_context.locals else_context.locals
+
 let rec check_instr c stack = function
-  | LocalGet x ->
-      let ty = lookup "local" c.locals x in
-      { symbol = Local x; ty } :: stack
+  | LocalGet x -> (c, lookup "local" c.locals x :: stack)
+  | LocalSet x ->
+      let _ = lookup "local" c.locals x in
+      let value, rest = pop_operand c i32 stack in
+      let locals =
+        List.mapi
+          (fun index previous ->
+            if Int32.of_int index = x then value else previous)
+          c.locals
+      in
+      ({ c with locals }, rest)
   | If (bt, then_, else_) ->
       let ft = functype_of_blocktype c bt in
       let condition, stack = pop_operand c i32 stack in
@@ -164,23 +189,29 @@ let rec check_instr c stack = function
       let branch = { c with labels = ft.results :: c.labels } in
       let then_context = assume branch condition ~fact:(NotEqual 0l) in
       let else_context = assume branch condition ~fact:(Equal 0l) in
-      check_block then_context params ft.results then_;
-      check_block else_context params ft.results else_;
-      List.rev_append (List.map (fresh_operand c) ft.results) rest
+      let then_context = check_block then_context params ft.results then_ in
+      let else_context = check_block else_context params ft.results else_ in
+      let locals = merge_locals c then_context else_context in
+      ( { c with locals },
+        List.rev_append (List.map (fresh_operand c) ft.results) rest )
   | instr ->
       let ft = type_of_instr c instr in
       let _, rest = pop c (List.rev ft.params) stack in
-      List.rev_append (List.map (fresh_operand c) ft.results) rest
+      (c, List.rev_append (List.map (fresh_operand c) ft.results) rest)
 
 and check_block c params results body =
-  let stack = List.fold_left (check_instr c) params body in
-  check_results c stack results
+  let c, stack =
+    List.fold_left
+      (fun (c, stack) instr -> check_instr c stack instr)
+      (c, params) body
+  in
+  check_results c stack results;
+  c
 
 let check_func (c : context) (f : func) : unit =
   let c = context_of_func c f in
   let results = Option.get c.return in
-  let stack = List.fold_left (check_instr c) [] f.body in
-  check_results c stack results
+  ignore (check_block c [] results f.body)
 
 let check_module (m : module_) : unit =
   let c = context_of_module m in

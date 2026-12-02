@@ -21,7 +21,14 @@ let branch local then_ else_ =
 
 let () =
   check (branch 1l divide zero);
+  check ([ I32Const 1l; LocalSet 1l ] @ divide);
   rejects "unguarded division" divide;
   rejects "division in the else branch" (branch 1l zero divide);
   rejects "guard on dividend" (branch 0l divide zero);
-  rejects "division after the join" (branch 1l zero zero @ (Drop :: divide))
+  rejects "division after the join" (branch 1l zero zero @ (Drop :: divide));
+  rejects "guard on a local before assignment"
+    (branch 1l ([ I32Const 0l; LocalSet 1l ] @ divide) zero);
+  rejects "assignment in one branch reaches the join"
+    ([ I32Const 1l; LocalSet 1l ]
+    @ branch 0l [ I32Const 0l; LocalSet 1l; I32Const 0l ] zero
+    @ (Drop :: divide))
